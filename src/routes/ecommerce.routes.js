@@ -216,6 +216,9 @@ router.get(
           $options: "i",
         },
       }));
+    // Every product sold online, published or not (inventory view).
+    if (req.query.commerce === "true")
+      filter.salesMode = { $in: ["ecommerce", "both"] };
     if (req.query.sellable === "true")
       Object.assign(filter, {
         isActive: true,

@@ -2,7 +2,7 @@ const ShippingConfig = require('../models/shippingConfig.model');
 const { bulk } = require('../middlewares/validators/schemas/shippingValidator');
 const { validateWilayas } = require('../services/shipping.service');
 const wilayas = require('../data/noest-shipping-catalog.json');
-const VERSION = 'static-noest-2026-12-14-v1';
+const VERSION = 'static-noest-2026-12-14-v2';
 
 // Replace the previous tariff catalog once. Future restarts preserve admin edits.
 async function installShippingCatalog() {

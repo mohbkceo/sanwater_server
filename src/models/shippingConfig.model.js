@@ -30,6 +30,7 @@ const wilayaSchema = new mongoose.Schema({
 const schema = new mongoose.Schema({
   _id: { type: String, default: 'noest' },
   revision: { type: Number, default: 0 },
+  catalogVersion: { type: String },
   wilayas: { type: [wilayaSchema], default: [] },
 }, { timestamps: true, versionKey: false });
 

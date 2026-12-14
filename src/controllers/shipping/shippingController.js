@@ -1,6 +1,5 @@
 const ShippingConfig = require('../../models/shippingConfig.model');
-const { quoteQuery, code, bulk } = require('../../middlewares/validators/schemas/shippingValidator');
-const { fetchSnapshot } = require('../../services/noestSync.service');
+const { quoteQuery, code } = require('../../middlewares/validators/schemas/shippingValidator');
 const { quote, validateWilayas } = require('../../services/shipping.service');
 const { logUpdateActivity } = require('../../utils/logger');
 const { SUCCESS } = require('../../config/messages');
@@ -54,16 +53,6 @@ async function getQuote(req, res, next) {
 async function adminList(req, res, next) {
   try { send(res, await config()); } catch (error) { next(error); }
 }
-async function previewNoest(req, res, next) {
-  try {
-    const current = await config();
-    const snapshot = await fetchSnapshot(current.wilayas);
-    const checked = bulk.validate({ revision: current.revision, wilayas: snapshot.wilayas }, { abortEarly: false });
-    if (checked.error) throw new CostumeException('NOEST returned invalid shipping records; nothing was saved.', 502, 'NOEST_SYNC_FAILED');
-    validateWilayas(checked.value.wilayas);
-    send(res, { revision: current.revision, wilayas: checked.value.wilayas, warnings: snapshot.warnings });
-  } catch (error) { next(error); }
-}
 async function save(req, res, next) {
   try {
     const before = await config();
@@ -91,4 +80,4 @@ async function save(req, res, next) {
   }
 }
 
-module.exports = { wilayas, communes, offices, getQuote, adminList, previewNoest, save };
+module.exports = { wilayas, communes, offices, getQuote, adminList, save };

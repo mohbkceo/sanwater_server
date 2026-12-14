@@ -6,6 +6,7 @@ const VERSION = 'static-noest-2026-12-14-v1';
 
 // Replace the previous tariff catalog once. Future restarts preserve admin edits.
 async function installShippingCatalog() {
+  if (await ShippingConfig.exists({ _id: 'noest', catalogVersion: VERSION })) return;
   const { error, value } = bulk.validate({ revision: 0, wilayas }, { abortEarly: false });
   if (error) throw error;
   validateWilayas(value.wilayas);

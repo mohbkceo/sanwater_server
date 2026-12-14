@@ -14,6 +14,8 @@ const corsOptions = require('./config/corsHandler');
 app.set('trust proxy', process.env.TRUST_PROXY || 'loopback')
 app.use(cookieParser())
 app.use(cors(corsOptions));
+// A complete commune catalog exceeds the standard 100 KB JSON limit.
+app.use('/shipping/admin/bulk', express.json({ limit: '1mb' }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

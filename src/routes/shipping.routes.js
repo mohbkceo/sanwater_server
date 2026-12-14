@@ -12,6 +12,7 @@ router.get('/wilayas/:wilayaCode/communes', controller.communes);
 router.get('/wilayas/:wilayaCode/communes/:communeCode/offices', controller.offices);
 router.get('/quote', controller.getQuote);
 router.get('/admin', authSanWater, authorize([PERMISSIONS.PRODUCTS.VIEW, PERMISSIONS.PRODUCTS.MANAGE]), controller.adminList);
+router.get('/admin/noest/preview', authSanWater, authorize(PERMISSIONS.PRODUCTS.MANAGE), controller.previewNoest);
 router.put('/admin/wilayas/:wilayaCode', authSanWater, authorize(PERMISSIONS.PRODUCTS.MANAGE), validate(saveWilaya), (req, res, next) => {
   if (req.params.wilayaCode !== req.body.wilaya.code) return res.status(400).json({ message: 'Wilaya code mismatch' });
   return controller.save(req, res, next);

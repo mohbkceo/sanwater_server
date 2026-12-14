@@ -16,6 +16,9 @@ const {
   round,
   blocked,
 } = require("./domain");
+// Recorded confirmation attempts. None of them changes the commercial status:
+// confirming is the CONFIRMED transition and refusing is a reasoned cancel.
+const CONFIRMATION_OUTCOMES = ["NO_ANSWER", "POSTPONED", "FOLLOW_UP", "INVALID_PHONE", "REFUSED"];
 function scope(user) {
   assert(can(user, "ecommerce.view"), "Order access denied", 403);
   return can(user, "ecommerce.viewAll")
@@ -330,7 +333,7 @@ async function act(id, input, user) {
     } else if (input.action === "confirmation") {
       assert(order.commercialStatus === "NEW", "Confirmation is closed", 409);
       assert(
-        ["NO_ANSWER", "POSTPONED"].includes(input.outcome),
+        CONFIRMATION_OUTCOMES.includes(input.outcome),
         "Confirmation outcome required",
       );
       assert(
@@ -567,10 +570,96 @@ function receipt(order) {
     financials: order.financials,
   };
 }
-function filters(query, user) {
+// Administrative views derived from the persisted dimensions. "processing" is
+// an aggregate of active fulfilment states, never a stored commercial status.
+const PROCESSING_STATES = ["CONFIRMED", "PREPARING", "READY_TO_SHIP"];
+const received = {
+  $subtract: [
+    { $add: [{ $ifNull: ["$payment.paid", 0] }, { $ifNull: ["$payment.collected", 0] }] },
+    { $ifNull: ["$payment.refunded", 0] },
+  ],
+};
+const PAYMENT_STATUS = {
+  // Nothing received yet on a live order.
+  unpaid: {
+    commercialStatus: { $nin: ["CANCELLED", "RETURNED"] },
+    $expr: { $lte: [received, 0] },
+  },
+  partial: {
+    commercialStatus: { $nin: ["CANCELLED", "RETURNED"] },
+    $expr: { $and: [{ $gt: [received, 0] }, { $lt: [received, "$financials.total"] }] },
+  },
+  paid: { $expr: { $gte: [received, "$financials.total"] } },
+  refunded: { "payment.refunded": { $gt: 0 } },
+  // Delivered (cash on delivery) but not yet fully collected or recorded.
+  pending: {
+    commercialStatus: "DELIVERED",
+    $expr: { $lt: [received, "$financials.total"] },
+  },
+};
+function viewClause(view, user, now = new Date()) {
+  switch (view) {
+    case "processing":
+      return { commercialStatus: { $in: PROCESSING_STATES } };
+    case "followUp":
+      return { commercialStatus: "NEW", "confirmation.followUpAt": { $ne: null } };
+    case "followUpDue":
+      return { commercialStatus: "NEW", "confirmation.followUpAt": { $lte: now } };
+    case "attention":
+      return {
+        $or: [
+          { issues: { $elemMatch: { status: "OPEN" } } },
+          { commercialStatus: "FAILED_DELIVERY" },
+          { important: true, commercialStatus: { $nin: ["DELIVERED", "RETURNED", "CANCELLED"] } },
+        ],
+      };
+    case "unassigned":
+      return { assignment: null, commercialStatus: { $nin: ["DELIVERED", "RETURNED", "CANCELLED"] } };
+    case "mine":
+      return { assignment: new mongoose.Types.ObjectId(String(user.uid)) };
+    case "paymentPending":
+      return PAYMENT_STATUS.pending;
+    default:
+      return null;
+  }
+}
+const VIEWS = ["processing", "followUp", "followUpDue", "attention", "unassigned", "mine", "paymentPending"];
+const escape = (value, max = 120) =>
+  String(value).trim().slice(0, max).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function filters(query, user, { omitStatus = false } = {}) {
   const clauses = [scope(user)];
-  for (const key of ["commercialStatus", "source"])
-    if (query[key]) clauses.push({ [key]: String(query[key]) });
+  if (query.commercialStatus && !omitStatus) {
+    const list = String(query.commercialStatus).split(",").filter(Boolean);
+    const { STATES } = require("./domain");
+    assert(list.every((s) => Object.hasOwn(STATES, s)), "Invalid status", 400);
+    clauses.push({ commercialStatus: list.length === 1 ? list[0] : { $in: list } });
+  }
+  if (query.view && !omitStatus) {
+    assert(VIEWS.includes(String(query.view)), "Invalid view", 400);
+    clauses.push(viewClause(String(query.view), user));
+  }
+  if (query.source) clauses.push({ source: String(query.source) });
+  if (query.paymentStatus) {
+    const clause = PAYMENT_STATUS[String(query.paymentStatus)];
+    assert(clause, "Invalid payment status", 400);
+    clauses.push(clause);
+  }
+  if (query.deliveryType) {
+    assert(["home", "stopDesk"].includes(String(query.deliveryType)), "Invalid delivery type", 400);
+    clauses.push({ "delivery.deliveryType": String(query.deliveryType) });
+  }
+  if (query.wilaya) {
+    const value = String(query.wilaya).trim().slice(0, 60);
+    clauses.push({ $or: [{ "delivery.wilayaCode": value }, { "delivery.wilayaName": { $regex: `^${escape(value, 60)}$`, $options: "i" } }] });
+  }
+  if (query.commune) {
+    const value = String(query.commune).trim().slice(0, 80);
+    clauses.push({ $or: [{ "delivery.communeCode": value }, { "delivery.communeName": { $regex: escape(value, 80), $options: "i" } }] });
+  }
+  if (query.product) {
+    const term = escape(query.product, 100);
+    clauses.push({ $or: [{ "items.name": { $regex: term, $options: "i" } }, { "items.sku": { $regex: term, $options: "i" } }] });
+  }
   if (query.stage) clauses.push({ "fulfillment.stage": String(query.stage) });
   if (query.assignment) {
     assert(mongoose.isValidObjectId(query.assignment), "Invalid assignment");
@@ -605,9 +694,13 @@ function filters(query, user) {
     const term = String(query.search)
       .slice(0, 120)
       .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const alternatives = ["orderNumber", "customer.name", "customer.phone"].map(
+    const alternatives = ["orderNumber", "customer.name", "customer.phone", "shipment.trackingNumber", "items.sku"].map(
       (key) => ({ [key]: { $regex: term, $options: "i" } }),
     );
+    // "0550 12 34 56" and "+213550123456" both find the stored +213 form.
+    const digits = String(query.search).replace(/\D/g, "");
+    if (digits.length >= 4 && digits.length < 9)
+      alternatives.push({ "customer.phone": { $regex: digits.replace(/^0/, "") } });
     try {
       alternatives.push({ "customer.phone": normalizePhone(query.search) });
     } catch {
@@ -617,11 +710,54 @@ function filters(query, user) {
   }
   return { $and: clauses };
 }
+const SORTS = {
+  newest: { createdAt: -1, _id: -1 },
+  oldest: { createdAt: 1, _id: 1 },
+  totalDesc: { "financials.total": -1, _id: -1 },
+  totalAsc: { "financials.total": 1, _id: 1 },
+};
+const sortFor = (value) => SORTS[value] || SORTS.newest;
+// Counts for every status tab and operational view, computed under the same
+// scope and secondary filters as the list (status and view excluded).
+async function counts(query, user) {
+  // Aggregation does not cast ids the way find() does.
+  const cast = (value) => Order.find().cast(Order, value);
+  const base = cast(filters(query, user, { omitStatus: true }));
+  const facet = { all: [{ $count: "n" }], byStatus: [{ $group: { _id: "$commercialStatus", n: { $sum: 1 } } }] };
+  const now = new Date();
+  for (const view of VIEWS) facet[view] = [{ $match: cast(viewClause(view, user, now)) }, { $count: "n" }];
+  const [result] = await Order.aggregate([{ $match: base }, { $facet: facet }]);
+  const out = { all: result.all[0]?.n || 0, byStatus: {} };
+  for (const row of result.byStatus) out.byStatus[row._id] = row.n;
+  for (const view of VIEWS) out[view] = result[view][0]?.n || 0;
+  return out;
+}
+// The order that follows `id` in the list defined by `query`, so staff can
+// work through a filtered queue without returning to the list.
+async function next(id, query, user) {
+  const current = await Order.findOne({ _id: id, ...scope(user) }).select("createdAt financials.total").lean();
+  assert(current, "Order not found in your scope", 404);
+  const sort = sortFor(query.sort);
+  const [[field, direction]] = Object.entries(sort);
+  const value = field === "createdAt" ? current.createdAt : current.financials?.total ?? 0;
+  const op = direction === -1 ? "$lt" : "$gt";
+  const after = {
+    $or: [{ [field]: { [op]: value } }, { [field]: value, _id: { [op]: current._id } }],
+  };
+  const list = filters(query, user);
+  list.$and.push(after);
+  const row = await Order.findOne(list).sort(sort).select("_id orderNumber").lean();
+  return row ? { id: row._id, orderNumber: row.orderNumber } : null;
+}
 module.exports = {
   create,
   act,
   scope,
   filters,
+  counts,
+  next,
+  sortFor,
+  CONFIRMATION_OUTCOMES,
   present,
   receipt,
   allocateNumber,

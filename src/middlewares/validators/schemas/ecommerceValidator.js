@@ -126,7 +126,7 @@ const action = Joi.object({
     ...Object.keys(require("../../../services/ecommerce/domain").STATES),
   ),
   reason: text(1000),
-  outcome: Joi.string().valid("NO_ANSWER", "POSTPONED"),
+  outcome: Joi.string().valid("NO_ANSWER", "POSTPONED", "FOLLOW_UP", "INVALID_PHONE", "REFUSED"),
   followUpAt: Joi.date().iso().greater("now"),
   note: text(3000),
   assignment: id.allow(null),

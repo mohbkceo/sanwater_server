@@ -346,7 +346,7 @@ router.get(
         .select(
           "-events -internalNotes -originalData -operations -idempotencyKey -requestHash",
         )
-        .sort({ createdAt: req.query.sort === "oldest" ? 1 : -1, _id: -1 })
+        .sort(orders.sortFor(req.query.sort))
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
@@ -359,6 +359,11 @@ router.get(
       limit,
     });
   }),
+);
+router.get(
+  "/orders/counts",
+  permission("view"),
+  handle(async (req, res) => send(res, await orders.counts(req.query, req.user))),
 );
 router.post(
   "/orders",
@@ -390,6 +395,13 @@ router.get(
     send(res, orders.present(o, req.user));
   }),
 );
+router.get(
+  "/orders/:id/next",
+  permission("view"),
+  handle(async (req, res) =>
+    send(res, await orders.next(validId(req.params.id), req.query, req.user)),
+  ),
+);
 router.post(
   "/orders/:id/actions",
   permission("view"),
@@ -404,12 +416,16 @@ router.post(
     ),
   ),
 );
+// Bulk operations run each order through the same single-order action, so
+// permissions, lifecycle rules, stock and revisions are checked per order.
+// Results distinguish applied, skipped (not eligible) and failed orders.
 router.post(
   "/orders/bulk/action",
   permission("view"),
   handle(async (req, res) => {
     const body = validators.parse(
       Joi.object({
+        action: Joi.string().valid("transition", "assign").default("transition"),
         orders: Joi.array()
           .min(1)
           .max(50)
@@ -422,24 +438,35 @@ router.post(
           )
           .required(),
         target: Joi.string()
-          .valid("CONFIRMED", "PREPARING", "READY_TO_SHIP")
-          .required(),
+          .valid(...Object.keys(domain.STATES))
+          .when("action", { is: "transition", then: Joi.required(), otherwise: Joi.forbidden() }),
+        reason: Joi.string().trim().max(1000),
+        assignment: validators.id.allow(null).when("action", { is: "assign", then: Joi.required(), otherwise: Joi.forbidden() }),
       }),
       req.body,
     );
+    domain.assert(
+      body.action !== "transition" || !["CANCELLED", "RETURNING"].includes(body.target) || body.reason,
+      "Reason required",
+    );
     const results = [];
     for (const o of body.orders) {
+      const input = body.action === "assign"
+        ? { revision: o.revision, requestId: o.requestId, action: "assign", assignment: body.assignment }
+        : {
+            revision: o.revision,
+            requestId: o.requestId,
+            action: "transition",
+            target: body.target,
+            ...(body.reason ? { reason: body.reason } : {}),
+          };
       try {
-        results.push({
-          id: o.id,
-          order: await orders.act(
-            o.id,
-            { ...o, id: undefined, action: "transition", target: body.target },
-            req.user,
-          ),
-        });
+        results.push({ id: o.id, status: "applied", order: await orders.act(o.id, input, req.user) });
       } catch (error) {
-        results.push({ id: o.id, error: error.message });
+        const code = error.statusCode || error.status;
+        // 409/403: the order is not eligible for this user (state, stock,
+        // revision, permission) and was left untouched.
+        results.push({ id: o.id, status: [403, 409].includes(code) ? "skipped" : "failed", error: error.message });
       }
     }
     send(res, results);
@@ -456,15 +483,65 @@ router.get(
         $in: await Order.find(orders.scope(req.user)).distinct("customerId"),
       };
     if (req.query.phone) filter.phone = domain.normalizePhone(req.query.phone);
+    if (req.query.search) {
+      const raw = String(req.query.search).trim().slice(0, 120);
+      const term = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const digits = raw.replace(/\D/g, "").replace(/^(?:213|0)/, "");
+      filter.$or = [
+        { name: { $regex: term, $options: "i" } },
+        ...(digits.length >= 3 ? [{ phone: { $regex: digits } }, { secondaryPhone: { $regex: digits } }] : []),
+      ];
+    }
+    if (req.query.wilaya) filter["delivery.wilayaCode"] = String(req.query.wilaya).slice(0, 30);
     const [customers, count] = await Promise.all([
       Customer.find(filter)
-        .sort({ createdAt: -1 })
+        .sort({ updatedAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
       Customer.countDocuments(filter),
     ]);
-    send(res, { customers, count, page, limit });
+    // Order statistics for this page only, within the viewer's order scope.
+    const stats = customers.length
+      ? await Order.aggregate([
+          {
+            $match: Order.find().cast(Order, {
+              $and: [orders.scope(req.user), { customerId: { $in: customers.map((c) => c._id) } }],
+            }),
+          },
+          {
+            $group: {
+              _id: "$customerId",
+              orderCount: { $sum: 1 },
+              orderValue: {
+                $sum: { $cond: [{ $in: ["$commercialStatus", ["CANCELLED", "RETURNED"]] }, 0, "$financials.total"] },
+              },
+              delivered: { $sum: { $cond: [{ $eq: ["$commercialStatus", "DELIVERED"] }, 1, 0] } },
+              cancelled: { $sum: { $cond: [{ $eq: ["$commercialStatus", "CANCELLED"] }, 1, 0] } },
+              lastOrderAt: { $max: "$createdAt" },
+            },
+          },
+        ])
+      : [];
+    const byId = new Map(stats.map((row) => [String(row._id), row]));
+    send(res, {
+      customers: customers.map(({ history, ...c }) => {
+        const row = byId.get(String(c._id));
+        return {
+          ...c,
+          stats: {
+            orderCount: row?.orderCount || 0,
+            orderValue: domain.round(row?.orderValue || 0),
+            delivered: row?.delivered || 0,
+            cancelled: row?.cancelled || 0,
+            lastOrderAt: row?.lastOrderAt || null,
+          },
+        };
+      }),
+      count,
+      page,
+      limit,
+    });
   }),
 );
 router.get(
@@ -491,11 +568,21 @@ router.get(
         .limit(limit)
         .lean(),
       Order.aggregate([
-        { $match: filter },
+        { $match: Order.find().cast(Order, filter) },
         {
           $group: {
             _id: null,
             orderCount: { $sum: 1 },
+            delivered: { $sum: { $cond: [{ $eq: ["$commercialStatus", "DELIVERED"] }, 1, 0] } },
+            cancelled: { $sum: { $cond: [{ $eq: ["$commercialStatus", "CANCELLED"] }, 1, 0] } },
+            returned: { $sum: { $cond: [{ $eq: ["$commercialStatus", "RETURNED"] }, 1, 0] } },
+            orderValue: {
+              $sum: { $cond: [{ $in: ["$commercialStatus", ["CANCELLED", "RETURNED"]] }, 0, "$financials.total"] },
+            },
+            received: {
+              $sum: { $subtract: [{ $add: ["$payment.paid", "$payment.collected"] }, "$payment.refunded"] },
+            },
+            lastOrderAt: { $max: "$createdAt" },
             realizedPurchases: {
               $sum: {
                 $cond: [
@@ -528,7 +615,7 @@ router.get(
     send(res, {
       customer,
       orders: history.map((o) => orders.present(o, req.user)),
-      stats: stats[0] || { orderCount: 0, realizedPurchases: 0 },
+      stats: stats[0] || { orderCount: 0, delivered: 0, cancelled: 0, returned: 0, orderValue: 0, received: 0, lastOrderAt: null, realizedPurchases: 0 },
       count,
       page,
       limit,

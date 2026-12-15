@@ -50,7 +50,9 @@ const STATES = {
   READY_TO_SHIP: ["SHIPPED", "CANCELLED"],
   SHIPPED: ["OUT_FOR_DELIVERY", "DELIVERED", "FAILED_DELIVERY", "RETURNING"],
   OUT_FOR_DELIVERY: ["DELIVERED", "FAILED_DELIVERY", "RETURNING"],
-  FAILED_DELIVERY: ["OUT_FOR_DELIVERY", "RETURNING"],
+  // A failed attempt can still end in delivery (rescheduled visit, stop-desk
+  // pickup) without an artificial "out for delivery" step.
+  FAILED_DELIVERY: ["OUT_FOR_DELIVERY", "DELIVERED", "RETURNING"],
   RETURNING: ["RETURNED"],
   DELIVERED: ["RETURNING"],
   RETURNED: [],
@@ -69,10 +71,19 @@ const can = (user, permission) =>
     user &&
       (user.role === "super_admin" || user.permissions?.includes(permission)),
   );
+// An order is blocked by an open blocking/critical issue or an active hold.
+// Blocked orders keep their current state but cannot move forward.
 const blocked = (order) =>
+  Boolean(order.hold?.active) ||
   order.issues?.some(
     (i) => i.status === "OPEN" && (i.blocking || i.severity === "CRITICAL"),
   );
+// Fulfilment stages that mean the goods are not ready to leave yet.
+const WAITING_STAGES = ["AWAITING_STOCK", "AWAITING_PRODUCTION", "IN_PRODUCTION"];
+const productionDone = (order) =>
+  !order.fulfillment?.requiresProduction ||
+  order.fulfillment.stage === "PREPARED" ||
+  Boolean(order.fulfillment.producedAt);
 function targets(order, user) {
   if (order.fulfillment.stage === "LEGACY_UNINITIALIZED")
     return can(user, "ecommerce.cancel") ? ["CANCELLED"] : [];
@@ -83,14 +94,15 @@ function targets(order, user) {
         !["PREPARING", "READY_TO_SHIP", "SHIPPED", "OUT_FOR_DELIVERY"].includes(
           target,
         )) &&
+      !(order.hold?.active && target === "CONFIRMED") &&
       !(
         target === "SHIPPED" &&
         (!order.shipment?.agency || !order.shipment?.trackingNumber)
       ) &&
       !(
         target === "READY_TO_SHIP" &&
-        order.fulfillment.requiresProduction &&
-        order.fulfillment.stage !== "PREPARED"
+        (!productionDone(order) ||
+          WAITING_STAGES.includes(order.fulfillment.stage))
       ),
   );
 }
@@ -288,6 +300,8 @@ module.exports = {
   targets,
   permissionFor,
   blocked,
+  productionDone,
+  WAITING_STAGES,
   generateVariants,
   validateCommerce,
   priceItem,

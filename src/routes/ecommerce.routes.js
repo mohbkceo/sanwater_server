@@ -93,7 +93,7 @@ router.post(
   handle(async (req, res) =>
     send(
       res,
-      await pricing.calculate(validators.parse(validators.quote, req.body)),
+      pricing.publicQuote(await pricing.calculate(validators.parse(validators.quote, req.body))),
     ),
   ),
 );
@@ -120,6 +120,44 @@ router.post(
       ),
       201,
     );
+  }),
+);
+// Abandoned checkout capture. Stored only once the visitor typed a valid
+// Algerian phone number and chose products (never for anonymous visitors),
+// only while the store setting is on, and deleted automatically after 30 days.
+const sessionLimiter = rateLimit({ windowMs: 60000, limit: 20, standardHeaders: true, legacyHeaders: false, validate: { trustProxy: false } });
+router.post(
+  "/checkout/session",
+  sessionLimiter,
+  handle(async (req, res) => {
+    const input = validators.parse(
+      Joi.object({
+        token: Joi.string().pattern(/^[a-zA-Z0-9_-]{16,80}$/).required(),
+        phone: Joi.string().trim().max(30).required(),
+        name: Joi.string().trim().max(120).allow(""),
+        items: Joi.array().min(1).max(50).items(Joi.object({ productId: validators.id.required(), variantId: Joi.string().max(100).required(), quantity: Joi.number().integer().min(1).max(1000).required(), name: Joi.string().max(200).allow("") })).required(),
+        delivery: Joi.object({ wilayaCode: Joi.string().max(30).allow(""), communeCode: Joi.string().max(30).allow(""), deliveryType: Joi.string().valid("home", "stopDesk"), address: Joi.string().max(300).allow(""), officeCode: Joi.string().max(30).allow("") }).default({}),
+        estimate: Joi.number().min(0).max(1e9),
+        landingPage: Joi.string().max(500).allow(""),
+        website: Joi.string().valid("").default(""),
+      }),
+      req.body,
+    );
+    const { operations } = { operations: await storeSettings.operations() };
+    if (!operations.orders.abandonedCheckouts) return send(res, { stored: false });
+    let phone;
+    try { phone = domain.normalizePhone(input.phone); } catch { return send(res, { stored: false }); }
+    const { CheckoutSession } = require("../models/commerceOperations.model");
+    const attribution = await tracking.resolveAttribution(req).catch(() => null);
+    await CheckoutSession.updateOne(
+      { token: input.token, status: { $in: ["OPEN", "CONTACTED"] } },
+      {
+        $set: { phone, name: input.name, items: input.items, delivery: input.delivery, estimate: input.estimate, landingPage: input.landingPage, lastActivityAt: new Date(), expiresAt: new Date(Date.now() + 30 * 86400000), ...(attribution ? { attribution } : {}) },
+        $setOnInsert: { status: "OPEN" },
+      },
+      { upsert: true },
+    ).catch((error) => { if (error.code !== 11000) throw error; });
+    send(res, { stored: true });
   }),
 );
 router.use(authSanWater);
@@ -343,7 +381,7 @@ router.get(
   permission("view"),
   handle(async (req, res) => {
     const { page, limit } = pagination(req.query),
-      filter = orders.filters(req.query, req.user);
+      filter = await orders.filtersFor(req.query, req.user);
     const [data, count] = await Promise.all([
       Order.find(filter)
         .select(
@@ -428,7 +466,7 @@ router.post(
   handle(async (req, res) => {
     const body = validators.parse(
       Joi.object({
-        action: Joi.string().valid("transition", "assign").default("transition"),
+        action: Joi.string().valid("transition", "assign", "delivery", "fulfillmentStage", "hold", "release").default("transition"),
         orders: Joi.array()
           .min(1)
           .max(50)
@@ -445,31 +483,43 @@ router.post(
           .when("action", { is: "transition", then: Joi.required(), otherwise: Joi.forbidden() }),
         reason: Joi.string().trim().max(1000),
         assignment: validators.id.allow(null).when("action", { is: "assign", then: Joi.required(), otherwise: Joi.forbidden() }),
+        deliveryStatus: Joi.string().valid(...Object.keys(require("../services/ecommerce/dimensions").DELIVERY_LIFECYCLE)).when("action", { is: "delivery", then: Joi.required(), otherwise: Joi.forbidden() }),
+        stage: Joi.string().valid("CONFIRMED", "AWAITING_STOCK", "PREPARING", "AWAITING_PRODUCTION", "PACKED").when("action", { is: "fulfillmentStage", then: Joi.required(), otherwise: Joi.forbidden() }),
+        collected: Joi.boolean(),
       }),
       req.body,
     );
     domain.assert(
-      body.action !== "transition" || !["CANCELLED", "RETURNING"].includes(body.target) || body.reason,
+      (body.action !== "transition" || !["CANCELLED", "RETURNING"].includes(body.target) || body.reason) &&
+        (body.action !== "hold" || body.reason),
       "Reason required",
     );
     const results = [];
     for (const o of body.orders) {
+      const common = { revision: o.revision, requestId: o.requestId };
       const input = body.action === "assign"
-        ? { revision: o.revision, requestId: o.requestId, action: "assign", assignment: body.assignment }
-        : {
-            revision: o.revision,
-            requestId: o.requestId,
-            action: "transition",
-            target: body.target,
-            ...(body.reason ? { reason: body.reason } : {}),
-          };
+        ? { ...common, action: "assign", assignment: body.assignment }
+        : body.action === "delivery"
+          ? { ...common, action: "delivery", deliveryStatus: body.deliveryStatus, ...(body.reason ? { note: body.reason, reason: body.reason } : {}), ...(body.collected ? { collected: true } : {}) }
+          : body.action === "fulfillmentStage"
+            ? { ...common, action: "fulfillmentStage", stage: body.stage }
+            : body.action === "hold"
+              ? { ...common, action: "hold", reason: body.reason }
+              : body.action === "release"
+                ? { ...common, action: "release" }
+                : {
+                    ...common,
+                    action: "transition",
+                    target: body.target,
+                    ...(body.reason ? { reason: body.reason } : {}),
+                  };
       try {
         results.push({ id: o.id, status: "applied", order: await orders.act(o.id, input, req.user) });
       } catch (error) {
         const code = error.statusCode || error.status;
         // 409/403: the order is not eligible for this user (state, stock,
         // revision, permission) and was left untouched.
-        results.push({ id: o.id, status: [403, 409].includes(code) ? "skipped" : "failed", error: error.message });
+        results.push({ id: o.id, status: [403, 409, 422].includes(code) ? "skipped" : "failed", error: error.message });
       }
     }
     send(res, results);
@@ -496,6 +546,16 @@ router.get(
       ];
     }
     if (req.query.wilaya) filter["delivery.wilayaCode"] = String(req.query.wilaya).slice(0, 30);
+    // Segments are computed from verified order history (see customer-segments).
+    if (req.query.segment) {
+      const segment = String(req.query.segment);
+      if (segment === "followUp") filter.nextFollowUpAt = { $ne: null };
+      else {
+        const sets = await require("./ecommerceOperations.routes").segmentSets(req.user);
+        domain.assert(Array.isArray(sets[segment]), "Invalid segment", 400);
+        filter._id = filter._id ? { $in: sets[segment].filter((x) => filter._id.$in.some((y) => String(y) === String(x))) } : { $in: sets[segment] };
+      }
+    }
     const [customers, count] = await Promise.all([
       Customer.find(filter)
         .sort({ updatedAt: -1, _id: -1 })
@@ -521,6 +581,7 @@ router.get(
               },
               delivered: { $sum: { $cond: [{ $eq: ["$commercialStatus", "DELIVERED"] }, 1, 0] } },
               cancelled: { $sum: { $cond: [{ $eq: ["$commercialStatus", "CANCELLED"] }, 1, 0] } },
+              returned: { $sum: { $cond: [{ $in: ["$commercialStatus", ["RETURNING", "RETURNED"]] }, 1, 0] } },
               lastOrderAt: { $max: "$createdAt" },
             },
           },
@@ -537,6 +598,7 @@ router.get(
             orderValue: domain.round(row?.orderValue || 0),
             delivered: row?.delivered || 0,
             cancelled: row?.cancelled || 0,
+            returned: row?.returned || 0,
             lastOrderAt: row?.lastOrderAt || null,
           },
         };
@@ -615,10 +677,24 @@ router.get(
       ]),
       Order.countDocuments(filter),
     ]);
+    const summary = stats[0] || { orderCount: 0, delivered: 0, cancelled: 0, returned: 0, orderValue: 0, received: 0, lastOrderAt: null, realizedPurchases: 0 };
+    summary.averageOrderValue = summary.delivered ? domain.round(summary.realizedPurchases / summary.delivered) : null;
+    // Facts from order history only (no scoring): refused deliveries count.
+    [summary.failedDeliveries, summary.returnedUndelivered] = await Promise.all([
+      Order.countDocuments({ ...filter, events: { $elemMatch: { "data.after": "FAILED_DELIVERY" } } }),
+      Order.countDocuments({ ...filter, commercialStatus: "RETURNED", events: { $not: { $elemMatch: { "data.after": "DELIVERED" } } } }),
+    ]);
+    const addresses = await Order.aggregate([
+      { $match: Order.find().cast(Order, filter) },
+      { $group: { _id: { w: "$delivery.wilayaCode", c: "$delivery.communeCode", t: "$delivery.deliveryType", a: "$delivery.address", o: "$delivery.office.code" }, wilayaName: { $first: "$delivery.wilayaName" }, communeName: { $first: "$delivery.communeName" }, office: { $first: "$delivery.office" }, uses: { $sum: 1 }, last: { $max: "$createdAt" } } },
+      { $sort: { last: -1 } },
+      { $limit: 10 },
+    ]);
     send(res, {
       customer,
+      addresses: addresses.map((a) => ({ wilayaCode: a._id.w, communeCode: a._id.c, deliveryType: a._id.t, address: a._id.a, wilayaName: a.wilayaName, communeName: a.communeName, office: a.office, uses: a.uses, lastUsedAt: a.last })),
       orders: history.map((o) => orders.present(o, req.user)),
-      stats: stats[0] || { orderCount: 0, delivered: 0, cancelled: 0, returned: 0, orderValue: 0, received: 0, lastOrderAt: null, realizedPurchases: 0 },
+      stats: summary,
       count,
       page,
       limit,
@@ -924,4 +1000,7 @@ router.get(
     send(res, { items, customer });
   }),
 );
+// Operations V2 (authenticated): confirmation queue, returns, shipping,
+// settlements, inventory, discounts, drafts, abandoned checkouts, views.
+router.use(require("./ecommerceOperations.routes"));
 module.exports = router;

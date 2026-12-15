@@ -11,7 +11,8 @@
     "migrate:ecommerce": "node src/scripts/migrate-ecommerce.js",
     "migrate:permissions": "node src/scripts/migrate-roles-to-permissions.js",
     "migrate:quotations-permission": "node src/scripts/migrate-orders-to-quotations-permission.js",
-    "migrate:analytics": "node src/scripts/migrate-analytics-permissions.js"
+    "migrate:analytics": "node src/scripts/migrate-analytics-permissions.js",
+    "migrate:operations-v2": "node src/scripts/migrate-operations-v2.js"
   },
   "keywords": [],
   "author": "",

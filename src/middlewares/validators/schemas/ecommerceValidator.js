@@ -86,6 +86,7 @@ const delivery = Joi.object({
 const cart = {
   items: Joi.array().min(1).max(50).items(item).required(),
   delivery: delivery.required(),
+  discountCode: Joi.string().trim().uppercase().max(40).allow(""),
 };
 const quote = Joi.object(cart);
 const create = Joi.object({
@@ -120,6 +121,10 @@ const action = Joi.object({
       "payment",
       "restock",
       "edit",
+      "delivery",
+      "fulfillmentStage",
+      "hold",
+      "release",
     )
     .required(),
   target: Joi.string().valid(
@@ -142,6 +147,13 @@ const action = Joi.object({
   amount: money.positive(),
   paymentKind: Joi.string().valid("paid", "collected", "refunded"),
   order: create,
+  deliveryStatus: Joi.string().valid(...Object.keys(require("../../../services/ecommerce/dimensions").DELIVERY_LIFECYCLE)),
+  rescheduledFor: Joi.date().iso().allow(null),
+  collected: Joi.boolean(),
+  shippingCost: money.allow(null),
+  stage: Joi.string().valid("CONFIRMED", "AWAITING_STOCK", "PREPARING", "AWAITING_PRODUCTION", "PACKED"),
+  addressVerified: Joi.boolean(),
+  until: Joi.date().iso().allow(null),
 });
 function parse(schema, value) {
   const r = schema.validate(value, { abortEarly: false, convert: true });

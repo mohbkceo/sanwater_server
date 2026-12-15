@@ -9,12 +9,20 @@ exports.StockMovement = model(
     productId: Schema.Types.ObjectId,
     variantId: String,
     orderId: Schema.Types.ObjectId,
+    // Change of sellable stock (variant quantity). Movements into the
+    // non-sellable buckets (quarantine, damaged, discarded) keep quantity 0
+    // and record the units in `units` with their `bucket`.
     quantity: Number,
     kind: String,
     reason: String,
+    // Adjustment reason code (RECEIVED, COUNT, DAMAGED, LOST, CORRECTION...).
+    code: String,
+    bucket: String,
+    units: Number,
+    returnId: Schema.Types.ObjectId,
     actor: Schema.Types.ObjectId,
     at: { type: Date, default: Date.now },
-  }),
+  }).index({ productId: 1, variantId: 1, at: -1 }),
 );
 exports.ProductEvent = model(
   "CommerceProductEvent",
@@ -52,6 +60,9 @@ exports.CommerceSettings = model(
       _id: String,
       checkoutEnabled: Boolean,
       partialPaymentsEnabled: Boolean,
+      // Order configuration, delivery agencies, alert thresholds and light
+      // automation (see settings.service OPERATION_DEFAULTS).
+      operations: { type: Object, default: undefined },
       revision: { type: Number, default: 0 },
       updatedBy: Schema.Types.ObjectId,
       history: { type: [Object], default: [] },

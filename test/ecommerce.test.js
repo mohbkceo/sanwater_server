@@ -1047,6 +1047,8 @@ test("store settings persist in MongoDB with compare-and-swap revisions and driv
   if (disabled) {
     const cart = { items: [{ productId: String(product._id), variantId: product.commerce.variants[0].id, quantity: 1 }], delivery: { wilayaCode: "16", communeCode: "01", deliveryType: "stopDesk", officeCode: "A" } };
     const quote = (await request(app).post("/ecommerce/quote").send(cart).expect(200)).body.data;
+    // Isolate this checkout from the preceding rate-limited submissions.
+    await require("../src/middlewares/rateLimit").publicSubmissionLimiter.resetKey("127.0.0.1");
     const refused = await request(app).post("/ecommerce/checkout").set("Idempotency-Key", key())
       .send({ ...cart, customer: { name: "Paused Client", phone: "0661234569" }, expectedQuote: quote.quoteFingerprint, source: "landing", website: "" });
     assert.equal(refused.status, 503);

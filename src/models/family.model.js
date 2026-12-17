@@ -18,7 +18,7 @@ const familySchema = new mongoose.Schema(
 );
 
 familySchema.pre('validate', function setSlug(next) {
-  if (!this.slug && this.name) this.slug = slugify(this.name);
+  if (!this.slug && this.name) this.slug = slugify(this.name) || 'group-' + this._id;
   next();
 });
 

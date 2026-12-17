@@ -3,7 +3,7 @@ const Product = require("../../models/product.model");
 const catalog = require("../../services/products/catalog");
 const variants = require("../../services/products/variants");
 const {
-  resolveSubFamilyAssignment,
+  withAssignment,
 } = require("../../services/taxonomy.service");
 const { logActivity } = require("../../utils/logger");
 const errorHandler = require("../../utils/error.middleware");
@@ -41,8 +41,8 @@ async function duplicate(req, res) {
       const id = randomUUID();
       return { ...v, id, sku: `SW-${id.toUpperCase()}`, stockQuantity: 0 };
     });
-    const product = new Product(catalog.prepare(copy));
-    await product.save();
+    const product = await withAssignment(copy, (assignment, session) =>
+      new Product(catalog.prepare({ ...copy, ...assignment })).save({ session }));
     await product.populate("family subFamily");
     await logActivity(req, "CREATE", "Product", product.serialNumber, {
       message: "Duplicated as draft; tracked stock reset to zero",
@@ -56,9 +56,6 @@ async function duplicate(req, res) {
 async function bulk(req, res) {
   try {
     const { items, changes } = req.body;
-    const assignment = changes.subFamily
-      ? await resolveSubFamilyAssignment(changes.subFamily)
-      : {};
     const results = [];
     // Bounded batch, four concurrent writes; each has its own compare-and-swap.
     for (let start = 0; start < items.length; start += 4) {
@@ -77,7 +74,7 @@ async function bulk(req, res) {
                 };
               const input = {
                 ...changes,
-                ...assignment,
+
                 catalogRevision: item.catalogRevision,
               };
               await catalog.update(item.serialNumber, input, product);
@@ -112,6 +109,10 @@ async function bulk(req, res) {
 async function health(req, res) {
   try {
     const rows = await Product.aggregate([
+      { $set: {
+        online: { $or: [{ $eq: ["$isEcommerce", true] }, { $in: ["$salesMode", ["both","ecommerce"]] }] },
+        enabled: { $filter: { input: { $ifNull: ["$commerce.variants", []] }, as: "v", cond: "$$v.enabled" } },
+      } },
       {
         $group: {
           _id: null,
@@ -123,11 +124,19 @@ async function health(req, res) {
                   $and: [
                     { $ne: [{ $ifNull: ["$name", ""] }, ""] },
                     { $ne: [{ $ifNull: ["$productId", ""] }, ""] },
-                    { $ne: [{ $ifNull: ["$family", null] }, null] },
-                    { $ne: [{ $ifNull: ["$subFamily", null] }, null] },
-                    { $isNumber: "$prices.productPrice" },
-                    { $gte: ["$prices.productPrice", 0] },
                     { $gt: [{ $size: { $ifNull: ["$gallery", []] } }, 0] },
+                    { $or: [
+                      { $not: ["$online"] },
+                      { $cond: [
+                        { $gt: [{ $size: { $ifNull: ["$commerce.variants", []] } }, 0] },
+                        { $and: [
+                          { $gt: [{ $size: "$enabled" }, 0] },
+                          { $allElementsTrue: [{ $map: {input:"$enabled", as:"v",
+                            in: { $isNumber: { $ifNull: ["$$v.price","$prices.productPrice"] } } } }] },
+                        ] },
+                        { $isNumber: "$prices.productPrice" },
+                      ] },
+                    ] },
                   ],
                 },
                 1,

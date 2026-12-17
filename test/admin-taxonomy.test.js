@@ -150,7 +150,9 @@ test('bulk assignment sets both Sub Family and its parent Family, including move
   const otherFamilyId = new mongoose.Types.ObjectId();
   const productIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
   let update;
-  t.mock.method(SubFamily, 'findById', () => thenableQuery({ _id: subFamilyId, family: otherFamilyId, name: 'Kitchen' }));
+  t.mock.method(mongoose.connection, 'transaction', fn => fn({}));
+  t.mock.method(Family, 'findByIdAndUpdate', () => ({ _id: familyId }));
+  t.mock.method(SubFamily, 'findByIdAndUpdate', () => thenableQuery({ _id: subFamilyId, family: otherFamilyId, name: 'Kitchen' }));
   t.mock.method(Product, 'countDocuments', () => Promise.resolve(productIds.length));
   t.mock.method(Product, 'updateMany', (query, change) => {
     update = { query, change };
@@ -166,7 +168,9 @@ test('bulk assignment sets both Sub Family and its parent Family, including move
 test('bulk removal only unassigns products in the selected Sub Family', async (t) => {
   const productIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
   let update;
-  t.mock.method(SubFamily, 'findById', () => thenableQuery({ _id: subFamilyId, family: familyId, name: 'Lavabo' }));
+  t.mock.method(mongoose.connection, 'transaction', fn => fn({}));
+  t.mock.method(Family, 'findByIdAndUpdate', () => ({ _id: familyId }));
+  t.mock.method(SubFamily, 'findByIdAndUpdate', () => thenableQuery({ _id: subFamilyId, family: familyId, name: 'Lavabo' }));
   t.mock.method(Product, 'countDocuments', () => Promise.resolve(productIds.length));
   t.mock.method(Product, 'updateMany', (query, change) => {
     update = { query, change };
@@ -176,12 +180,14 @@ test('bulk removal only unassigns products in the selected Sub Family', async (t
   const result = await removeProductsFromSubFamily(String(subFamilyId), productIds.map(String));
   assert.equal(result.removedCount, 1);
   assert.equal(String(update.query.subFamily), String(subFamilyId));
-  assert.deepEqual(update.change.$set, { subFamily: null, family: null });
+  assert.deepEqual(update.change.$set, { subFamily: null, family: familyId });
 });
 
 test('bulk assignment rejects missing Products instead of partially assigning', async (t) => {
   const productIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
-  t.mock.method(SubFamily, 'findById', () => thenableQuery({ _id: subFamilyId, family: familyId, name: 'Lavabo' }));
+  t.mock.method(mongoose.connection, 'transaction', fn => fn({}));
+  t.mock.method(Family, 'findByIdAndUpdate', () => ({ _id: familyId }));
+  t.mock.method(SubFamily, 'findByIdAndUpdate', () => thenableQuery({ _id: subFamilyId, family: familyId, name: 'Lavabo' }));
   t.mock.method(Product, 'countDocuments', () => Promise.resolve(1));
   await assert.rejects(() => assignProductsToSubFamily(String(subFamilyId), productIds.map(String)), /Resource Invalid/);
 });
@@ -197,13 +203,12 @@ test('runtime taxonomy contains no Product ID prefix derivation', () => {
   assert.doesNotMatch(runtimeFiles, /productId\s*\.\s*(?:slice|substring)\s*\(\s*0\s*,\s*2/i);
 });
 
-test('taxonomy validators cover slugs, visibility, order, and password deletion', () => {
-  assert.equal(createFamilySchema.validate({ name: 'Mixers', slug: 'mixers', order: 2, isActive: false }).error, undefined);
-  assert.ok(createFamilySchema.validate({ name: 'Mixers', slug: 'Not Valid' }).error);
-  assert.equal(createSubFamilySchema.validate({ name: 'Lavabo', slug: 'lavabo' }).error, undefined);
-  assert.ok(deleteFamilySchema.validate({}).error);
-  assert.equal(deleteFamilySchema.validate({ password: 'secret' }).error, undefined);
-  assert.ok(deleteSubFamilySchema.validate({ password: 'secret', replacementSubFamilyId: 'bad-id' }).error);
+test('taxonomy needs only names and deletion needs no password', () => {
+  assert.equal(createFamilySchema.validate({ name: 'Mixers' }).error, undefined);
+  assert.ok(createFamilySchema.validate({ name: 'Mixers', slug: 'manual' }).error);
+  assert.equal(createSubFamilySchema.validate({ name: 'Lavabo' }).error, undefined);
+  assert.equal(deleteFamilySchema.validate({}).error, undefined);
+  assert.equal(deleteSubFamilySchema.validate({}).error, undefined);
   assert.equal(productIdsSchema.validate({ productIds: [String(subFamilyId)] }).error, undefined);
   assert.ok(productIdsSchema.validate({ productIds: [] }).error);
   assert.ok(productIdsSchema.validate({ productIds: [String(subFamilyId), String(subFamilyId)] }).error);

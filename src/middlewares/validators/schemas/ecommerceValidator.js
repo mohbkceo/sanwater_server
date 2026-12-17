@@ -55,7 +55,7 @@ const product = Joi.object({
     ),
   subFamily: id.allow(null, ""),
   salesMode: Joi.string().valid("catalog", "ecommerce", "both").required(),
-  basePrice: money.required(),
+  basePrice: money.allow(null).optional(),
   commerce: commerce.required(),
 });
 const item = Joi.object({

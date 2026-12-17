@@ -42,6 +42,7 @@ const PageContentSchema = new mongoose.Schema(
       unique: true,
     },
 
+    website: { type: mongoose.Schema.Types.Mixed, default: undefined },
     mainTitle: String,
 
     subTitle: String,

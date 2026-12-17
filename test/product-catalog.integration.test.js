@@ -462,3 +462,119 @@ test("catalog visibility hides ecommerce and both products from every public cat
     else process.env.PUBLIC_SITE_ORIGIN = origin;
   }
 });
+
+test("optional taxonomy, moving and deleting populated containers preserve product data", async () => {
+  const add = async name => (await as("post","/families").send({name}).expect(201)).body.data.family;
+  const a = await add("Bathroom"), b = await add("Accessories");
+  const child = (await as("post","/families/"+a._id+"/subfamilies").send({name:"Taps"}).expect(201)).body.data.subFamily;
+  const input = { family:null,subFamily:null,prices:undefined,isEcommerce:false,isActive:true,status:"published",salesMode:"catalog" };
+  const p = await create(input);
+  const q = await create({...input,prices:{productPrice:235}});
+  assert.equal(p.prices?.productPrice, undefined);
+  const stored = () => Product.findById(p._id).lean();
+  const edit = await as("put","/products/"+p.serialNumber).send({catalogRevision:0,shortDescription:"Details"}).expect(200);
+  assert.equal(edit.body.data.prices?.productPrice, undefined);
+  const original = await stored();
+  async function move(changes) {
+    const docs = await Product.find({_id:{$in:[p._id,q._id]}}).lean();
+    const items = docs.map(({serialNumber,catalogRevision})=>({serialNumber,catalogRevision}));
+    const result = await as("post","/products/admin/bulk").send({items,changes}).expect(200);
+    assert.equal(result.body.data.succeeded,2);
+  }
+  await move({family:a._id});
+  const listing = (await request(app).get("/products?family="+a.slug).expect(200)).body.data.products;
+  assert.equal(listing.length,2);
+  assert.doesNotMatch(JSON.stringify(listing),/price|commerce|catalogSummary/i);
+  await move({subFamily:child._id});
+  await as("put","/families/"+a._id).send({name:"Bath"}).expect(200);
+  await as("put","/families/subfamilies/"+child._id).send({name:"Kitchen",family:b._id}).expect(200);
+  assert.equal(String((await stored()).family),b._id);
+  await move({subFamily:null});
+  assert.equal(String((await stored()).family),b._id);
+  await move({subFamily:child._id});
+  await as("delete","/families/subfamilies/"+child._id).expect(200);
+  assert.equal((await stored()).subFamily,null);
+  assert.equal(String((await stored()).family),b._id);
+  const next = (await as("post","/families/"+b._id+"/subfamilies").send({name:"New"}).expect(201)).body.data.subFamily;
+  await move({subFamily:next._id});
+  await as("delete","/families/"+b._id).expect(200);
+  assert.equal(await SubFamily.countDocuments({family:b._id}),0);
+  const after = await stored();
+  assert.equal(after.family,null);
+  assert.equal(after.subFamily,null);
+  for(const key of ["slug","name","serialNumber","gallery","status","prices","variantsV2","commerce","salesMode","productId"])
+    assert.deepEqual(after[key],original[key],key);
+  assert.equal((await Product.findById(q._id)).prices.productPrice,235);
+  const detail = (await request(app).get("/products/"+q.slug).expect(200)).body.data;
+  assert.equal(detail.prices,undefined);
+  assert.equal(detail.variantsV2,undefined);
+  await move({family:a._id});
+  assert.equal(String((await stored()).family),a._id);
+});
+
+test("commerce drafts may omit price, but all enabled variants need effective prices at publication", async()=>{
+  const draft = await create({prices:undefined});
+  const url="/products/"+draft.serialNumber;
+  const publish={status:"published",isActive:true,catalogRevision:0};
+  await as("put",url).send(publish).expect(422);
+  await as("put",url).send({...publish,prices:{productPrice:500}}).expect(200);
+});
+
+test("website content requires permission, validates destinations, prevents stale writes and hides disabled accounts",async()=>{
+  const url="/content/page_content/website";
+  const body={revision:0,fr:{hero_title:"Accueil"},ar:{site_company:"المؤسسة"},social:{
+    Instagram:{url:"https://instagram.com/example",enabled:false},Telegram:{url:"https://t.me/example",enabled:true}
+  }};
+  await as("put",url,viewer).send(body).expect(403);
+  await as("put",url).send({...body,en:{hero_title:"<script>"}}).expect(400);
+  await as("put",url).send({...body,settings:{primaryLink:"javascript:alert(1)"}}).expect(400);
+  await as("put",url).send({...body,social:{X:{url:"https://x.com.attacker.example/test",enabled:true}}}).expect(400);
+  await as("put",url).send(body).expect(200);
+  await as("put",url).send(body).expect(409);
+  const page=(await request(app).get(url).expect(200)).body.data;
+  assert.equal(page.fr.hero_title,"Accueil");
+  assert.equal(page.social.Instagram,undefined);
+  assert.equal(page.social.Telegram.enabled,true);
+  const editor=(await as("get","/content/page_content/admin/website").expect(200)).body.data;
+  assert.equal(editor.social.Instagram.enabled,false);
+});
+
+test("concurrent assignment and deletion cannot leave dangling references",async()=>{
+  const parent=await Family.create({name:"Concurrency"});
+  const child=await SubFamily.create({name:"Concurrent",family:parent._id});
+  const product=await create({family:null,subFamily:null});
+  const [assigned,deleted]=await Promise.all([
+    as("post","/families/subfamilies/"+child._id+"/products").send({productIds:[product._id]}),
+    as("delete","/families/"+parent._id)
+  ]);
+  assert.equal(deleted.status,200);
+  assert.ok([200,400,422].includes(assigned.status));
+  const stored=await Product.findById(product._id);
+  assert.equal(stored.family,null);
+  assert.equal(stored.subFamily,null);
+});
+
+test("existing Sales document and website settings remain independent",async()=>{
+  const url="/content/page_content/sales-contact";
+  const body={slug:"sales-contact",mainTitle:"Contact",logo:"/logo-white.svg",
+    contactSections:[{region:"Alger",maps:"https://maps.google.com/?q=Alger",phones:[{number:"0123456789"}]}],
+    salesData:[{title:"Sales",phones:["0123456789"]}]};
+  await as("put",url).send(body).expect(200);
+  const page=(await request(app).get(url).expect(200)).body.data;
+  assert.equal(page.salesData[0].phones[0],"0123456789");
+  assert.equal(page.website,undefined);
+});
+
+test("published commerce can use overrides without a base and rejects partial coverage",async()=>{
+  const rows=generateCombinations(options).variants;
+  rows[0].priceOverride=42;
+  const sale={...payload(),prices:undefined,variantsV2:rows,status:"published",isActive:true};
+  await as("post","/products").send(sale).expect(422);
+  rows[1].priceOverride=73;
+  const product=await create(sale);
+  const landing=await request(app).get("/ecommerce/products/"+product.serialNumber).expect(200);
+  assert.deepEqual(landing.body.data.variants.map(v=>v.price),[42,73]);
+  const listing=await request(app).get("/ecommerce/products").expect(200);
+  assert.doesNotMatch(JSON.stringify(listing.body.data.products),/prices|priceOverride|unitPrice/);
+  await as("get","/products/admin/health").expect(200);
+});

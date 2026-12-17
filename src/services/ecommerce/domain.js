@@ -156,7 +156,7 @@ function generateVariants(options = [], existing = [], prefix = "SW") {
   });
 }
 function validateCommerce(commerce, basePrice) {
-  assert(Number.isFinite(basePrice) && basePrice >= 0, "Base price required");
+  assert(basePrice == null || (Number.isFinite(basePrice) && basePrice >= 0), "Invalid base price");
   const variants = commerce.variants || [];
   assert(
     variants.length > 0 && variants.length <= 100,
@@ -220,6 +220,8 @@ function validateCommerce(commerce, basePrice) {
       "Invalid offer dates",
     );
   }
+  assert(!commerce.published || variants.every(v => !v.enabled || Number.isFinite(v.price ?? basePrice)),
+    "Price required for every enabled variant");
   assert(
     !commerce.published || variants.some((v) => v.enabled),
     "Enable a variant before publishing",

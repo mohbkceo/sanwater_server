@@ -83,6 +83,11 @@ router.delete(
 );
 
 // Page content
+router.get("/page_content/admin/website", authSanWater, authorize(PERMISSIONS.CONTENT.MANAGE), (req, res) => {
+  req.contentAdmin = true;
+  req.params.slug = "website";
+  return getPageContent(req, res);
+});
 router.get("/page_content/:slug", getPageContent);
 router.put(
   "/page_content/:slug",

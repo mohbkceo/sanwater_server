@@ -17,25 +17,8 @@ const {
 } = require('../../services/products/visibility');
 const {
   resolveCatalogFilter,
-  resolveSubFamilyAssignment,
+  withAssignment,
 } = require("../../services/taxonomy.service");
-
-async function catalogAssignment(body) {
-  if (body.subFamily === undefined && body.family === undefined) return {};
-  if (body.subFamily === undefined) {
-    if (!body.family) return { family: null, subFamily: null };
-    throw new CostumeExption(ERRORS.INVALID.msg, ERRORS.INVALID.statusCode, ERRORS.INVALID.key, { message: 'sub_family_required' });
-  }
-  if (body.subFamily === null || body.subFamily === '') {
-    if (body.family) throw new CostumeExption(ERRORS.INVALID.msg, ERRORS.INVALID.statusCode, ERRORS.INVALID.key, { message: 'sub_family_required' });
-    return { family: null, subFamily: null };
-  }
-  const assignment = await resolveSubFamilyAssignment(body.subFamily);
-  if (body.family && String(body.family) !== String(assignment.family)) {
-    throw new CostumeExption(ERRORS.INVALID.msg, ERRORS.INVALID.statusCode, ERRORS.INVALID.key, { message: 'sub_family_does_not_belong_to_family' });
-  }
-  return assignment;
-}
 
 async function createProduct(req, res) {
   try {
@@ -79,9 +62,9 @@ async function createProduct(req, res) {
       );
     }
 
-    const product = new Product(catalog.prepare({
+    const product = await withAssignment(req.body, (assignment, session) => new Product(catalog.prepare({
       author,
-      ...(await catalogAssignment(req.body)),
+      ...assignment,
       name,
       serialNumber,
       tags,
@@ -105,9 +88,7 @@ async function createProduct(req, res) {
       status,
       seo,
       ...Object.fromEntries(['salesMode', 'variantSchemaVersion', 'variantOptions', 'variantsV2'].filter(key => req.body[key] !== undefined).map(key => [key, req.body[key]])),
-    }));
-
-    await product.save();
+    })).save({ session }));
     await product.populate('family subFamily');
     await logActivity(req, "CREATE", "Product", serialNumber, buildEntityDetails('Product', product, `Created product ${product.name || serialNumber}`));
     await emitBusinessEvent('product_created', 'product', product._id, 'created', {}, { userId: req.user.uid }).catch(() => null);
@@ -189,10 +170,10 @@ async function getProducts(req, res) {
 
     if (isAdmin && assignment === 'unassigned') {
       query.$and = [...(query.$and || []), {
-        $or: [{ subFamily: null }, { subFamily: { $exists: false } }],
+        family: null,
       }];
     } else if (isAdmin && assignment === 'assigned') {
-      query.$and = [...(query.$and || []), { subFamily: { $exists: true, $ne: null } }];
+      query.$and = [...(query.$and || []), { family: { $exists: true, $ne: null } }];
     }
 
     Object.assign(query, await resolveCatalogFilter({
@@ -201,8 +182,8 @@ async function getProducts(req, res) {
       publicOnly: !isAdmin,
     }));
 
-    const min = toNumber(minPrice);
-    const maxP = toNumber(maxPrice);
+    const min = isAdmin ? toNumber(minPrice) : undefined;
+    const maxP = isAdmin ? toNumber(maxPrice) : undefined;
 
     // Price lives at `prices.productPrice` on the schema, not a top-level
     // `price` field — querying `price` directly (as this used to) matches
@@ -219,7 +200,7 @@ async function getProducts(req, res) {
     // real data to filter on yet.
 
     const sortFieldMap = { updatedAt: 'updatedAt', status: 'status', createdAt: "createdAt", price: "prices.productPrice", name: "name", _id: "_id" };
-    const safeSortBy = sortFieldMap[sortBy] || (isAdmin ? 'updatedAt' : 'createdAt');
+    const safeSortBy = (typeof sortBy === 'string' && Object.hasOwn(sortFieldMap,sortBy) && (isAdmin || sortBy !== 'price') ? sortFieldMap[sortBy] : null) || (isAdmin ? 'updatedAt' : 'createdAt');
     const safeSortOrder = String(sortOrder).toLowerCase() === "asc" ? 1 : -1;
 
     const sort = {};
@@ -242,7 +223,7 @@ async function getProducts(req, res) {
     const totalPages = isAdmin ? Math.max(Math.ceil(totalCount / limit), 1) : undefined;
 
     return returnResponse(res, SUCCESS.RESOURCES_FOUND, {
-      products: products.map(catalog.serialize),
+      products: products.map(isAdmin ? catalog.serialize : catalog.publicProduct),
       count: products.length,
       ...(isAdmin ? {
         totalCount,
@@ -282,7 +263,7 @@ async function getProduct(req, res) {
       .populate('subFamily', 'name slug family isActive')
       .populate({
         path: "relatedProducts",
-        select: "name slug productId gallery shortDescription",
+        select: "name slug serialNumber productId gallery shortDescription",
         ...(req.catalogAdmin ? {} : { match: publicCatalogFilter() }),
       });
 
@@ -295,7 +276,7 @@ async function getProduct(req, res) {
       );
     }
 
-    return returnResponse(res, SUCCESS.RESOURCES_UPDATED, catalog.serialize(product));
+    return returnResponse(res, SUCCESS.RESOURCES_UPDATED, req.catalogAdmin ? catalog.serialize(product) : catalog.publicProduct(product));
   } catch (error) {
     errorHandler(res, error);
   }
@@ -359,7 +340,7 @@ async function updateProduct(req, res) {
     if (!before) {
       throw new CostumeExption(ERRORS.NOT_FOUND.msg, ERRORS.NOT_FOUND.statusCode, ERRORS.NOT_FOUND.key, { message: `product_not_found` });
     }
-    Object.assign(updateData, await catalogAssignment(req.body));
+    for (const key of ['family', 'subFamily']) if (key in req.body) updateData[key] = req.body[key];
     for (const key of ['catalogRevision', 'salesMode', 'variantSchemaVersion', 'variantOptions', 'variantsV2']) if (req.body[key] !== undefined) updateData[key] = req.body[key];
     const product = await catalog.update(serialNumber, updateData, before);
 

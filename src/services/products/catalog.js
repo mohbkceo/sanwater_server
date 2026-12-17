@@ -108,6 +108,7 @@ function prepare(input, previous = {}) {
     ...data,
     prices: { ...before.prices, ...data.prices },
   };
+  const publishing = merged.status === "published" && merged.isActive !== false;
   if (merged.variantSchemaVersion === 2) {
     validateVariants(
       merged.variantOptions || [],
@@ -117,7 +118,7 @@ function prepare(input, previous = {}) {
     if (merged.variantsV2?.length) {
       data.commerce = commerceProjection(merged);
       data.commerce.published =
-        merged.status === "published" && merged.isActive === true;
+        publishing;
       data.commerce.revision = (before.commerce?.revision || 0) + 1;
       // Without an explicit channel (older clients), keep the previous
       // inference: clearing the flag on a former E-commerce product kept it
@@ -133,7 +134,7 @@ function prepare(input, previous = {}) {
       const id = `base-${merged.serialNumber || before.serialNumber}`;
       data.commerce = {
         ...before.commerce,
-        published: merged.status === "published" && merged.isActive === true,
+        published: publishing,
         revision: (before.commerce?.revision || 0) + 1,
         options: [],
         variants: [
@@ -149,20 +150,20 @@ function prepare(input, previous = {}) {
           },
         ],
       };
+      if (!structured && before.commerce?.variants?.length && !before.variantsV2?.length)
+        data.commerce.variants = before.commerce.variants;
       data.salesMode = "ecommerce";
     } else if (before.commerce) {
       data.commerce = {
         ...before.commerce,
-        options: [],
-        variants: [],
-        published: false,
+        ...(structured ? { options: [], variants: [] } : {}),
+        published: publishing,
         revision: (before.commerce.revision || 0) + 1,
       };
     }
     // Only enforce readiness when publishing or changing a published product's essentials.
     if (
-      merged.status === "published" &&
-      merged.isActive === true &&
+      publishing &&
       !readiness(merged).ready
     )
       throw new Exception(
@@ -172,13 +173,28 @@ function prepare(input, previous = {}) {
         readiness(merged).required,
       );
   }
+  if (merged.variantSchemaVersion !== 2 && merged.isActive !== false &&
+      (merged.status === "published" || merged.commerce?.published) && readiness(merged).required.price === false)
+    throw new Exception("Price required for every enabled variant", 422, "PRODUCT_NOT_READY");
   return data;
 }
 async function update(serialNumber, input, previous) {
   const before = plain(previous);
-  const data = prepare(input, before);
+  const { withAssignment } = require("../taxonomy.service");
+  return withAssignment(input, (assignment, session) => {
+    const fields = { ...input };
+    delete fields.family;
+    delete fields.subFamily;
+    return persist(serialNumber, { ...fields, ...assignment }, before, session);
+  }, before);
+}
+async function persist(serialNumber, input, before, session) {
+  // Classification alone must never regenerate commerce, SKU or stock data.
+  const data = Object.keys(input).every(key => ["catalogRevision", "family", "subFamily"].includes(key))
+    ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "catalogRevision"))
+    : prepare(input, before);
   const requiresRevision =
-    before.variantSchemaVersion === 2 || "variantsV2" in input;
+    before.variantSchemaVersion === 2 || "variantsV2" in input || "catalogRevision" in input;
   if (
     requiresRevision &&
     input.catalogRevision !== (before.catalogRevision || 0)
@@ -197,7 +213,7 @@ async function update(serialNumber, input, previous) {
   const product = await Product.findOneAndUpdate(
     criteria,
     { $set: data, $inc: { catalogRevision: 1 } },
-    { new: true, runValidators: true },
+    { new: true, runValidators: true, session },
   )
     .populate("family", "name slug")
     .populate("subFamily", "name slug family");
@@ -217,4 +233,17 @@ function serialize(doc) {
       }
     : product;
 }
-module.exports = { prepare, update, serialize };
+function publicProduct(doc) {
+  const product = plain(doc);
+  const fields = [
+    "_id", "serialNumber", "slug", "name", "productId", "tags", "gallery",
+    "shortDescription", "description", "material", "finishes", "dimensions",
+    "installation", "applications", "specifications", "documents", "relatedProducts",
+    "family", "subFamily", "productVariants", "variantOptions", "isActive",
+  ];
+  const result = Object.fromEntries(fields.filter(key => key in product).map(key => [key, product[key]]));
+  if (result.family?.isActive === false) result.family = result.subFamily = null;
+  if (result.subFamily?.isActive === false) result.subFamily = null;
+  return { ...result, metadata: require("./metadata")(product) };
+}
+module.exports = { prepare, update, serialize, publicProduct };

@@ -36,10 +36,10 @@ Product page views and inquiries never mutate inventory. The repository already 
 - Converted-product updates require `catalogRevision` from the read response. The write compares revision, `updatedAt` and the existing commerce revision, then increments the catalog revision atomically. Stale saves return HTTP 409 and the editor retains the user's input.
 - Legacy partial price updates now preserve existing `prices.shippingPrice`. Shipping quotes continue using the geographical tariff service.
 - `status`, `isActive`, `isEcommerce`, `salesMode` and commerce publication retain their separate meanings. In particular, `isEcommerce: false` historically means catalog inclusion, not a universal “cannot be sold” flag. Existing public filtering was preserved. Draft/hide/archive editor actions explicitly set the corresponding state and visibility values.
-- Publishing active V2 products requires a name, reference, valid base price, family/subfamily, gallery image and valid variants. Descriptions are recommendations, not publishing blockers. Hiding an incomplete product remains possible.
+- Publishing an active V2 product requires a name, reference, gallery image and valid variants. Classification is optional. Online sales require an effective price for every enabled variant, inherited from the base or supplied by an override. Drafts can omit prices.
 - Duplicate creates a new ID, reference, serial number, slug and variant IDs/SKUs; resets quantities; saves a hidden draft; clears canonical SEO identity; and copies no order, analytics, or sales records. Gallery assets are shared by reference.
 
-Product API responses include additive `catalogSummary` and backend-generated `metadata`. Metadata uses real product content and configured `PUBLIC_SITE_ORIGIN`/`FRONTEND_URL` and `PUBLIC_SITE_NAME`. Existing stored canonical URLs and SEO fields are preserved. The editor sends no manual SEO values.
+Administrative product API responses include additive `catalogSummary` and backend-generated `metadata`. Metadata uses real product content and configured `PUBLIC_SITE_ORIGIN`/`FRONTEND_URL` and `PUBLIC_SITE_NAME`. Existing stored canonical URLs and SEO fields are preserved. The editor sends no manual SEO values.
 
 ## API additions
 

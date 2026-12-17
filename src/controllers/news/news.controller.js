@@ -3,6 +3,10 @@ const News = require('../../models/news.model');
 const NewsRevision = require('../../models/newsRevision.model');
 const Product = require('../../models/product.model');
 const { publicCatalogFilter } = require('../../services/products/visibility');
+const publicRelated = () => ({
+  path: 'relatedProducts', match: publicCatalogFilter(),
+  select: 'name productId serialNumber slug gallery shortDescription',
+});
 const User = require('../../models/user.model');
 const Event = require('../../models/event.model');
 const returnResponse = require('../../utils/responseHandler');
@@ -94,7 +98,7 @@ const getAllNews = async (req, res, next) => {
     if (req.query.search) query.$text = { $search: String(req.query.search).slice(0, 150) };
 
     const find = News.find(query, admin ? undefined : '-authorUser')
-      .populate('relatedProducts', 'name serialNumber slug gallery shortDescription prices');
+      .populate(admin ? { path:'relatedProducts', select:'name serialNumber slug gallery shortDescription' } : publicRelated());
     if (admin) find.populate('authorUser', 'fullName email');
     const [news, count, counts, filterOptions] = await Promise.all([
       find.sort(req.query.search ? { score: { $meta: 'textScore' } } : { publishedAt: -1, updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
@@ -113,7 +117,7 @@ const getAllNews = async (req, res, next) => {
 
 const getNewsBySlug = async (req, res, next) => {
   try {
-    const news = await News.findOne({ slug: req.params.slug, ...publicFilter() }).select('-authorUser').populate('relatedProducts', 'name serialNumber slug gallery shortDescription prices');
+    const news = await News.findOne({ slug: req.params.slug, ...publicFilter() }).select('-authorUser').populate(publicRelated());
     if (!news) return res.status(404).json({ success: false, message: 'News article not found' });
     const article = await withInlineProducts(news, true);
     return returnResponse(res, SUCCESS.RESOURCES_FOUND, { ...article, metadata: metadata(article) });

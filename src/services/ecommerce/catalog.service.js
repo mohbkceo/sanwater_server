@@ -102,7 +102,7 @@ async function save(id, input, user) {
         session,
       });
     else if (input.subFamily !== undefined)
-      assignment = { family: null, subFamily: null };
+      assignment = { subFamily: null };
     Object.assign(product, assignment, {
       name: input.name,
       productId: input.productId,
@@ -112,7 +112,7 @@ async function save(id, input, user) {
       isEcommerce: input.salesMode === "ecommerce",
       prices: {
         ...product.toObject().prices,
-        productPrice: input.basePrice,
+        ...(input.basePrice !== undefined ? { productPrice: input.basePrice } : {}),
       },
       commerce: {
         ...(product.commerce?.toObject() || {}),

@@ -38,7 +38,7 @@ const productFields = {
         variants: JOI.array().items(JOI.object({ variantData: JOI.string().allow('') })).optional(),
     })).optional(),
     prices: JOI.object({
-        productPrice: JOI.number().min(0).precision(2).strict().optional(),
+        productPrice: JOI.number().min(0).precision(2).strict().allow(null).optional(),
         // Accept legacy API payloads, but never use this for shipping quotes.
         shippingPrice: JOI.number().min(0).optional(),
     }).optional(),

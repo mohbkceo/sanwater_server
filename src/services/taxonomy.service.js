@@ -13,8 +13,14 @@ function invalidTaxonomy(message) {
 async function resolveSubFamilyAssignment(subFamilyId, { activeOnly = false, session } = {}) {
   if (!mongoose.isValidObjectId(subFamilyId)) throw invalidTaxonomy('invalid_sub_family');
 
+  if (session) {
+    const child = await lockContainer(SubFamily, subFamilyId, session);
+    const parent = await lockContainer(Family, child.family, session);
+    if (activeOnly && (!child.isActive || !parent.isActive)) throw invalidTaxonomy('inactive_taxonomy');
+    return { family: parent._id, subFamily: child._id };
+  }
   const query = SubFamily.findById(subFamilyId).populate('family');
-  if (session) query.session(session);
+
   const subFamily = await query;
   if (!subFamily || !subFamily.family) throw invalidTaxonomy('sub_family_not_found');
   if (activeOnly && (!subFamily.isActive || !subFamily.family.isActive)) {
@@ -24,40 +30,50 @@ async function resolveSubFamilyAssignment(subFamilyId, { activeOnly = false, ses
   return { subFamily: subFamily._id, family: subFamily.family._id };
 }
 
-async function validateBulkAssignment(subFamilyId, productIds) {
-  if (!mongoose.isValidObjectId(subFamilyId)) throw invalidTaxonomy('invalid_sub_family');
+// Updating the destination inside the same transaction makes concurrent
+// moves/deletes conflict even when they did not see the incoming product.
+async function lockContainer(Model, id, session) {
+  if (!mongoose.isValidObjectId(id)) throw invalidTaxonomy('invalid_container');
+  const doc = await Model.findByIdAndUpdate(id, { $inc: { __v: 1 } }, { session, timestamps: false });
+  if (!doc) throw invalidTaxonomy('container_not_found');
+  return doc;
+}
 
-  const uniqueProductIds = [...new Set(productIds.map(String))];
-  if (!uniqueProductIds.length || uniqueProductIds.some((id) => !mongoose.isValidObjectId(id))) {
-    throw invalidTaxonomy('invalid_product_ids');
+async function withAssignment(input, write, previous = {}) {
+  if (input.subFamily === undefined && input.family === undefined) return write({});
+  if (!input.subFamily && !input.family) {
+    return write(input.family === undefined ? { subFamily: null } : { family: null, subFamily: null });
   }
-
-  const subFamily = await SubFamily.findById(subFamilyId).select('_id family name');
-  if (!subFamily || !subFamily.family) throw invalidTaxonomy('sub_family_not_found');
-
-  const productCount = await Product.countDocuments({ _id: { $in: uniqueProductIds } });
-  if (productCount !== uniqueProductIds.length) throw invalidTaxonomy('one_or_more_products_not_found');
-
-  return { subFamily, productIds: uniqueProductIds };
+  return mongoose.connection.transaction(async session => {
+    const previousSub = previous.subFamily?._id || previous.subFamily;
+    if (input.subFamily) {
+      const assignment = await resolveSubFamilyAssignment(input.subFamily, { session });
+      if (String(previousSub) !== String(input.subFamily) || input.family === undefined ||
+          String(input.family) === String(assignment.family)) return write(assignment, session);
+    }
+    if (input.family) await lockContainer(Family, input.family, session);
+    return write({ family: input.family || null, subFamily: null }, session);
+  });
 }
 
-async function assignProductsToSubFamily(subFamilyId, productIds) {
-  const validated = await validateBulkAssignment(subFamilyId, productIds);
-  const result = await Product.updateMany(
-    { _id: { $in: validated.productIds } },
-    { $set: { subFamily: validated.subFamily._id, family: validated.subFamily.family } },
-  );
-  return { subFamily: validated.subFamily, matchedCount: result.matchedCount, assignedCount: result.modifiedCount };
+function changeMembership(subFamilyId, ids, remove) {
+  const productIds = [...new Set(ids.map(String))];
+  if (!productIds.length || productIds.some(id => !mongoose.isValidObjectId(id))) throw invalidTaxonomy('invalid_product_ids');
+  return mongoose.connection.transaction(async session => {
+    const subFamily = await lockContainer(SubFamily, subFamilyId, session);
+    await lockContainer(Family, subFamily.family, session);
+    const query = { _id: { $in: productIds } };
+    if (await Product.countDocuments(query, { session }) !== productIds.length) throw invalidTaxonomy('one_or_more_products_not_found');
+    if (remove) query.subFamily = subFamily._id;
+    const result = await Product.updateMany(query, {
+      $set: { subFamily: remove ? null : subFamily._id, family: subFamily.family },
+      $inc: { catalogRevision: 1 },
+    }, { session });
+    return { subFamily, matchedCount: result.matchedCount, [remove ? 'removedCount' : 'assignedCount']: result.modifiedCount };
+  });
 }
-
-async function removeProductsFromSubFamily(subFamilyId, productIds) {
-  const validated = await validateBulkAssignment(subFamilyId, productIds);
-  const result = await Product.updateMany(
-    { _id: { $in: validated.productIds }, subFamily: validated.subFamily._id },
-    { $set: { subFamily: null, family: null } },
-  );
-  return { subFamily: validated.subFamily, matchedCount: result.matchedCount, removedCount: result.modifiedCount };
-}
+const assignProductsToSubFamily = (id, ids) => changeMembership(id, ids, false);
+const removeProductsFromSubFamily = (id, ids) => changeMembership(id, ids, true);
 
 async function resolveCatalogFilter({ family, subFamily, publicOnly = false } = {}) {
   const filter = {};
@@ -85,15 +101,7 @@ async function resolveCatalogFilter({ family, subFamily, publicOnly = false } = 
   }
 
   if (publicOnly) {
-    if (!familyDoc && !subFamilyDoc) {
-      const activeFamilies = await Family.find({ isActive: true }).distinct('_id');
-      const activeSubFamilies = await SubFamily.find({ isActive: true, family: { $in: activeFamilies } }).distinct('_id');
-      filter.family = { $in: activeFamilies };
-      filter.subFamily = { $in: activeSubFamilies };
-    } else if (familyDoc && !subFamilyDoc) {
-      const activeSubFamilies = await SubFamily.find({ family: familyDoc._id, isActive: true }).distinct('_id');
-      filter.subFamily = { $in: activeSubFamilies };
-    } else if (subFamilyDoc && !familyDoc) {
+    if (subFamilyDoc && !familyDoc) {
       const parent = await Family.findOne({ _id: subFamilyDoc.family, isActive: true }).lean();
       if (!parent) return { _id: null };
     }
@@ -104,25 +112,21 @@ async function resolveCatalogFilter({ family, subFamily, publicOnly = false } = 
 
 async function getFamilyTree({ admin = false, slug } = {}) {
   const familyQuery = { ...(admin ? {} : { isActive: true }), ...(slug ? { slug: String(slug).toLowerCase() } : {}) };
-  const families = await Family.find(familyQuery).sort({ order: 1, name: 1 }).lean();
+  const families = await Family.find(familyQuery).sort({ name: 1 }).lean();
   if (!families.length) return [];
 
   const familyIds = families.map((family) => family._id);
   const subFamilies = await SubFamily.find({
     family: { $in: familyIds },
     ...(admin ? {} : { isActive: true }),
-  }).sort({ order: 1, name: 1 }).lean();
+  }).sort({ name: 1 }).lean();
 
   // Public counts follow the public catalog policy, so E-commerce products
   // (landing-page only) are never counted in family navigation.
   const publicMatch = admin ? {} : publicCatalogFilter();
-  const visibleProductMatch = admin ? {} : {
-    ...publicMatch,
-    subFamily: { $in: subFamilies.map((entry) => entry._id) },
-  };
   const [familyCounts, subFamilyCounts] = await Promise.all([
     Product.aggregate([
-      { $match: { family: { $in: familyIds }, ...visibleProductMatch } },
+      { $match: { family: { $in: familyIds }, ...publicMatch } },
       { $group: { _id: '$family', count: { $sum: 1 } } },
     ]),
     Product.aggregate([
@@ -141,21 +145,19 @@ async function getFamilyTree({ admin = false, slug } = {}) {
       _id: entry._id,
       name: entry.name,
       slug: entry.slug,
-      description: entry.description,
       image: entry.image,
-      order: entry.order,
       isActive: entry.isActive,
       productCount: subFamilyCountMap.get(String(entry._id)) || 0,
     });
   });
 
-  return families.map((family) => ({
+  const byName = (a,b) => a.name.localeCompare(b.name, 'fr', {sensitivity:'base', numeric:true});
+  for (const children of grouped.values()) children.sort(byName);
+  return families.sort(byName).map((family) => ({
     _id: family._id,
     name: family.name,
     slug: family.slug,
-    description: family.description,
     image: family.image,
-    order: family.order,
     isActive: family.isActive,
     seo: family.seo || {},
     productCount: familyCountMap.get(String(family._id)) || 0,
@@ -165,6 +167,7 @@ async function getFamilyTree({ admin = false, slug } = {}) {
 }
 
 module.exports = {
+  lockContainer, withAssignment,
   assignProductsToSubFamily,
   getFamilyTree,
   removeProductsFromSubFamily,

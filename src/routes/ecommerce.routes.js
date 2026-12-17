@@ -62,7 +62,7 @@ router.get(
       Product.countDocuments(filter),
     ]);
     send(res, {
-      products: products.map(catalog.publicProduct),
+      products: products.map(({ _id, name, productId, gallery, serialNumber, slug }) => ({ _id, name, productId, gallery, serialNumber, slug })),
       count,
       page,
       limit,
@@ -84,6 +84,9 @@ router.get(
       ...reference,
     }).populate("family subFamily", "name slug").lean();
     domain.assert(p, "Product unavailable", 404, "PRODUCT_UNAVAILABLE");
+    domain.assert(p.commerce.variants.some(v => v.enabled) &&
+      p.commerce.variants.every(v => !v.enabled || Number.isFinite(v.price ?? p.prices?.productPrice)),
+      "Product unavailable", 404, "PRODUCT_UNAVAILABLE");
     send(res, catalog.publicProductDetails(p));
   }),
 );

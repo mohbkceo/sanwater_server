@@ -471,3 +471,69 @@ test("when inspection is not required, returned parcels go straight back to stoc
   assert.equal(o.inventoryState, "RESTOCKED");
   assert.equal(o.dimensions.return, "COMPLETED");
 });
+
+
+test("confirmation preserves every prior outcome and is idempotent after unsuccessful calls", async () => {
+  for (const outcomes of [[], ["NO_ANSWER"], ["FOLLOW_UP"], ["POSTPONED"], ["INVALID_PHONE"], ["NO_ANSWER", "POSTPONED", "FOLLOW_UP"]]) {
+    let order = await create();
+    for (const outcome of outcomes) {
+      order = await act(order, "confirmation", { outcome, ...(outcome === "POSTPONED" ? { followUpAt: new Date(Date.now() + 3600000) } : {}) });
+    }
+    const input = { revision: order.revision, requestId: key(), action: "transition", target: "CONFIRMED" };
+    const [first, second] = await Promise.all([orders.act(order._id, input, user), orders.act(order._id, input, user)]);
+    assert.equal(first.commercialStatus, "CONFIRMED");
+    assert.equal(second.revision, first.revision);
+    const persisted = await Order.findById(order._id).lean();
+    assert.deepEqual(persisted.confirmation.attempts.map(attempt => attempt.outcome), outcomes);
+    assert.equal(persisted.events.filter(event => event.kind === "transition" && event.data.target === "CONFIRMED").length, 1);
+    assert.equal(persisted.confirmation.status, "CONFIRMED");
+    assert.equal(persisted.payment.paid, 0);
+    assert.equal(persisted.fulfillment.stage, "CONFIRMED");
+    assert.equal(persisted.shipment.shippedAt, undefined);
+  }
+});
+
+
+test("legacy missing variants fail confirmation with a meaningful conflict and no partial update", async () => {
+  let order = await create();
+  order = await act(order, "confirmation", { outcome: "NO_ANSWER" });
+  const original = await Product.findById(product._id).lean();
+  try {
+    await Product.updateOne({ _id: product._id }, { $unset: { "commerce.variants": 1 } });
+    await assert.rejects(act(order, "transition", { target: "CONFIRMED" }), error =>
+      error.statusCode === 409 && error.message === "Product or variant is no longer available");
+    const persisted = await Order.findById(order._id).lean();
+    assert.equal(persisted.commercialStatus, "NEW");
+    assert.equal(persisted.revision, order.revision);
+    assert.equal(persisted.confirmation.attempts.length, 1);
+    assert.equal(persisted.confirmation.status, "NO_ANSWER");
+  } finally {
+    await Product.updateOne({ _id: product._id }, { $set: { "commerce.variants": original.commerce.variants } });
+  }
+});
+
+test("customer refusal records history and permits a reasoned cancellation without payment or shipping", async () => {
+  let order = await create();
+  order = await act(order, "confirmation", { outcome: "REFUSED", note: "Customer refused" });
+  assert.equal(order.commercialStatus, "NEW");
+  assert.equal(order.confirmation.attempts[0].outcome, "REFUSED");
+  order = await act(order, "transition", { target: "CANCELLED", reason: "Customer refused" });
+  assert.equal(order.commercialStatus, "CANCELLED");
+  assert.equal(order.confirmation.attempts.length, 1);
+  assert.equal(order.payment.paid, 0);
+  assert.equal(order.shipment.shippedAt, undefined);
+});
+
+
+test("auto-next skips confirmed and held orders and returns null at the end of the eligible queue", async () => {
+  const current = await create();
+  const confirmed = await move(await create(), "CONFIRMED");
+  const held = await act(await create(), "hold", { reason: "Review" });
+  const eligible = await create();
+  for (const [index, order] of [current, confirmed, held, eligible].entries()) {
+    await Order.updateOne({ _id: order._id }, { $set: { createdAt: new Date(2026, 0, 1, 0, index) } }, { timestamps: false });
+  }
+  const query = { sort: "oldest", confirmationOnly: "true" };
+  assert.equal(String((await orders.next(current._id, query, user)).id), String(eligible._id));
+  assert.equal(await orders.next(eligible._id, query, user), null);
+});

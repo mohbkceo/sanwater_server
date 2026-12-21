@@ -44,3 +44,21 @@ test('draft, closed, deleted and missing jobs cannot receive applications withou
   await applications.submit({params:{id:String(position._id)},body:{fullName:'X',email:'invalid',hiringId:String(position._id)}},{status(code){result=code;return this;},json(){return this;}},error=>{throw error;});
   assert.equal(result,400);
 });
+
+
+test('application search, pagination, date filters and summary use stored records', async () => {
+  const position = await job('Quality assistant');
+  await Application.create([
+    { hiringId: position._id, candidate: { fullName: 'Amina (Example)', email: 'amina@example.test', phone: '0550123456' }, stage: 'screening', createdAt: new Date('2026-01-10T12:00:00Z') },
+    { hiringId: position._id, candidate: { fullName: 'Samir Example', email: 'samir@example.test' }, stage: 'hired', createdAt: new Date('2026-01-11T12:00:00Z') },
+  ]);
+  const search = await request(app).get('/admin/applications').query({ hiringId: String(position._id), search: '(Example)', from: '2026-01-10', to: '2026-01-10', limit: 1 }).expect(200);
+  assert.equal(search.body.data.total, 1);
+  assert.equal(search.body.data.rows[0].candidate.fullName, 'Amina (Example)');
+  assert.equal(search.body.data.stageCounts.screening, 1);
+  assert.equal(search.body.data.stageCounts.hired, 1);
+  assert.ok(search.body.data.positions.some(row => row.title === 'Quality assistant'));
+  const next = await request(app).get('/admin/applications').query({ hiringId: String(position._id), limit: 1, page: 2 }).expect(200);
+  assert.equal(next.body.data.total, 2);
+  assert.equal(next.body.data.rows[0].candidate.fullName, 'Amina (Example)');
+});

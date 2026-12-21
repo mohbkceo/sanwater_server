@@ -1030,6 +1030,10 @@ async function next(id, query, user) {
   };
   const list = await filtersFor(query, user);
   list.$and.push(after);
+  if (query.confirmationOnly === "true") {
+    assert(can(user, "ecommerce.confirm"), "Confirmation permission required", 403);
+    list.$and.push({ commercialStatus: "NEW", "hold.active": { $ne: true }, "fulfillment.stage": { $ne: "LEGACY_UNINITIALIZED" } });
+  }
   const row = await Order.findOne(list).sort(sort).select("_id orderNumber").lean();
   return row ? { id: row._id, orderNumber: row.orderNumber } : null;
 }

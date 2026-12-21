@@ -34,16 +34,31 @@ async function submit(req, res, next) {
 }
 async function list(req, res, next) {
   try {
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    const page = Math.min(100000, Math.max(1, Math.floor(Number(req.query.page) || 1)));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(req.query.limit) || 20)));
     const query = {};
     if (req.query.stage && Application.STAGES.includes(req.query.stage)) query.stage = req.query.stage;
     if (req.query.hiringId && mongoose.isValidObjectId(req.query.hiringId)) query.hiringId = req.query.hiringId;
-    const [rows, total] = await Promise.all([
-      Application.find(query).select('-notes -stageHistory').populate('hiringId', 'title').populate('assignedTo', 'fullName').sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : '';
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = ['candidate.fullName', 'candidate.email', 'candidate.phone'].map(field => ({ [field]: { $regex: escaped, $options: 'i' } }));
+    }
+    for (const [key, comparison] of [['from', '$gte'], ['to', '$lt']]) {
+      const value = req.query[key];
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) continue;
+      const date = new Date(`${value}T00:00:00+01:00`);
+      if (Number.isNaN(date.getTime())) continue;
+      if (key === 'to') date.setTime(date.getTime() + 86400000);
+      query.createdAt = { ...query.createdAt, [comparison]: date };
+    }
+    const [rows, total, stageCounts, positions] = await Promise.all([
+      Application.find(query).select('-notes -stageHistory').populate('hiringId', 'title').populate('assignedTo', 'fullName').sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       Application.countDocuments(query),
+      Application.aggregate([{ $group: { _id: '$stage', count: { $sum: 1 } } }]),
+      Application.distinct('hiringId').then(ids => Hiring.find({ _id: { $in: ids } }).select('title').sort({ title: 1 }).lean()),
     ]);
-    return res.json({ success: true, data: { rows, total, page, limit } });
+    return res.json({ success: true, data: { rows, total, page, limit, stageCounts: Object.fromEntries(stageCounts.map(row => [row._id, row.count])), positions } });
   } catch (error) { next(error); }
 }
 async function detail(req, res, next) {

@@ -310,9 +310,16 @@ test("concurrent landing checkout creates one order, visible and actionable to a
   const detailUrl = `/ecommerce/orders/${one._id}`;
   const visible = (await request(app).get(detailUrl).set("Cookie", cookie).expect(200)).body.data;
   assert.ok(visible.availableActions.includes("CONFIRMED"));
+  const noAnswer = await request(app).post(`${detailUrl}/actions`).set("Cookie", cookie)
+    .set("X-CSRF-Token", "local-nonce")
+    .send({ revision: visible.revision, requestId: key(), action: "confirmation", outcome: "NO_ANSWER" }).expect(200);
+  assert.equal(noAnswer.body.data.confirmation.status, "NO_ANSWER");
   const confirmed = await request(app).post(`${detailUrl}/actions`).set("Cookie", cookie)
     .set("X-CSRF-Token", "local-nonce")
-    .send({ revision: visible.revision, requestId: key(), action: "transition", target: "CONFIRMED" }).expect(200);
+    .send({ revision: noAnswer.body.data.revision, requestId: key(), action: "transition", target: "CONFIRMED" }).expect(200);
+  const refreshed = (await request(app).get(detailUrl).set("Cookie", cookie).expect(200)).body.data;
+  assert.equal(refreshed.confirmation.status, "CONFIRMED");
+  assert.equal(refreshed.confirmation.attempts[0].outcome, "NO_ANSWER");
   assert.equal(confirmed.body.data.commercialStatus, "CONFIRMED");
   await User.updateOne({ _id: staff._id }, { $pull: { permissions: "ecommerce.viewAll" } });
   assert.equal((await list()).body.data.count, 0);

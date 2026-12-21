@@ -69,6 +69,11 @@ router.get(
     });
   }),
 );
+const hasPublishedVariants = (product) => {
+  const variants = product?.commerce?.variants || [];
+  return variants.some(v => v.enabled) &&
+    variants.every(v => !v.enabled || Number.isFinite(v.price ?? product.prices?.productPrice));
+};
 router.get(
   "/products/:reference",
   quoteLimiter,
@@ -84,10 +89,33 @@ router.get(
       ...reference,
     }).populate("family subFamily", "name slug").lean();
     domain.assert(p, "Product unavailable", 404, "PRODUCT_UNAVAILABLE");
-    domain.assert(p.commerce.variants.some(v => v.enabled) &&
-      p.commerce.variants.every(v => !v.enabled || Number.isFinite(v.price ?? p.prices?.productPrice)),
+    domain.assert(hasPublishedVariants(p),
       "Product unavailable", 404, "PRODUCT_UNAVAILABLE");
     send(res, catalog.publicProductDetails(p));
+  }),
+);
+// Supply product-specific metadata to crawlers before the SPA loads.
+router.get(
+  "/products/:reference/render",
+  handle(async (req, res) => {
+    const { publicOrigin } = require("../services/newsMetadata");
+    const productMetadata = require("../services/products/metadata");
+    const { renderLandingHTML } = productMetadata;
+    const product = await Product.findOne({
+      serialNumber: req.params.reference,
+      isActive: true,
+      "commerce.published": true,
+      salesMode: { $in: ["ecommerce", "both"] },
+    }).lean();
+    const shell = await fetch(new URL('/index.html', publicOrigin(true)), { signal: AbortSignal.timeout(8000), redirect: 'error' });
+    domain.assert(shell.ok, "Public HTML shell unavailable", 503);
+    const template = await shell.text();
+    domain.assert(template.includes('</head>') && /id=["']root["']/.test(template), "Invalid public HTML shell", 503);
+    const available = product && hasPublishedVariants(product);
+    const metadata = available ? productMetadata(product, { path: `/products/landing_product/${encodeURIComponent(product.serialNumber)}` }) : {
+      title: req.params.reference, description: '', robots: 'noindex,nofollow', openGraph: {}, twitter: {},
+    };
+    return res.status(available ? 200 : 404).type('html').send(renderLandingHTML(template, metadata));
   }),
 );
 router.post(
@@ -449,16 +477,24 @@ router.get(
 router.post(
   "/orders/:id/actions",
   permission("view"),
-  handle(async (req, res) =>
-    send(
-      res,
-      await orders.act(
-        validId(req.params.id),
-        validators.parse(validators.action, req.body),
-        req.user,
-      ),
-    ),
-  ),
+  handle(async (req, res) => {
+    try {
+      const input = validators.parse(validators.action, req.body);
+      const order = await orders.act(validId(req.params.id), input, req.user);
+      return send(res, order);
+    } catch (error) {
+      // Expected domain errors are safe to return. Do not log order payloads,
+      // validator values or database error messages containing customer data.
+      if (error.statusCode && (error.statusCode < 500 || error.key)) {
+        return res.status(error.statusCode).json({ message: error.message, code: error.key, errorCode: error.statusCode });
+      }
+      const conflict = error.name === 'VersionError' || error.code === 11000;
+      const status = conflict ? 409 : error.statusCode || (error.name === 'ValidationError' ? 422 : 500);
+      const code = conflict ? 'STALE_REVISION' : error.key || 'ORDER_ACTION_FAILED';
+      console.error('Order action failed', { name: error.name, code, status, stack: String(error.stack || '').split('\n').slice(1, 6) });
+      return res.status(status).json({ message: conflict ? 'Order changed. Reload before retrying.' : 'Order action failed', code, errorCode: status });
+    }
+  }),
 );
 // Bulk operations run each order through the same single-order action, so
 // permissions, lifecycle rules, stock and revisions are checked per order.

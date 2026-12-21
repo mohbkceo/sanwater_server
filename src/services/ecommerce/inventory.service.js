@@ -88,7 +88,7 @@ async function consume(order, session) {
 async function reserve(order, user, session) {
   for (const item of order.items) {
     const product = await Product.findById(item.productId).session(session).lean();
-    const variant = product?.commerce?.variants.find(v => v.id === item.variantId);
+    const variant = product?.commerce?.variants?.find(v => v.id === item.variantId);
     assert(product?.isActive && product.commerce?.published && ['ecommerce', 'both'].includes(product.salesMode) && variant?.enabled, 'Product or variant is no longer available', 409);
     // Operational tracking follows current configuration; commercial snapshots stay intact.
     item.trackStock = Boolean(variant.trackStock);

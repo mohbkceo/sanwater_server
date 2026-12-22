@@ -1,4 +1,4 @@
-const { plainText, publicOrigin, metadataTags } = require("../newsMetadata");
+const { plainText, publicOrigin } = require("../newsMetadata");
 // `path` selects the generated canonical page. E-commerce products are not in
 // the public catalog, so their public serializers pass the landing page path.
 function productMetadata(product, { path } = {}) {
@@ -47,11 +47,4 @@ function productMetadata(product, { path } = {}) {
   }
   return data;
 }
-function renderLandingHTML(template, data) {
-  return template.replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, '')
-    .replace(/<meta\b(?=[^>]*(?:name|property)=["'](?:description|robots|og:[^"']+|twitter:[^"']+)["'])[^>]*>/gi, '')
-    .replace(/<link\b(?=[^>]*rel=["'](?:canonical|icon)["'])[^>]*>/gi, '')
-    .replace('</head>', `<link rel="icon" type="image/svg+xml" href="/product-icon.svg">${metadataTags(data)}</head>`);
-}
 module.exports = productMetadata;
-module.exports.renderLandingHTML = renderLandingHTML;

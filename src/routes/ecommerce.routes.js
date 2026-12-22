@@ -94,28 +94,22 @@ router.get(
     send(res, catalog.publicProductDetails(p));
   }),
 );
-// Supply product-specific metadata to crawlers before the SPA loads.
+// Metadata for the frontend's landing page function, which injects it into its own
+// HTML shell. This must never request the public site: that would be a circular call.
 router.get(
-  "/products/:reference/render",
+  "/products/:reference/metadata",
   handle(async (req, res) => {
-    const { publicOrigin } = require("../services/newsMetadata");
-    const productMetadata = require("../services/products/metadata");
-    const { renderLandingHTML } = productMetadata;
     const product = await Product.findOne({
       serialNumber: req.params.reference,
       isActive: true,
       "commerce.published": true,
       salesMode: { $in: ["ecommerce", "both"] },
     }).lean();
-    const shell = await fetch(new URL('/index.html', publicOrigin(true)), { signal: AbortSignal.timeout(8000), redirect: 'error' });
-    domain.assert(shell.ok, "Public HTML shell unavailable", 503);
-    const template = await shell.text();
-    domain.assert(template.includes('</head>') && /id=["']root["']/.test(template), "Invalid public HTML shell", 503);
-    const available = product && hasPublishedVariants(product);
-    const metadata = available ? productMetadata(product, { path: `/products/landing_product/${encodeURIComponent(product.serialNumber)}` }) : {
-      title: req.params.reference, description: '', robots: 'noindex,nofollow', openGraph: {}, twitter: {},
-    };
-    return res.status(available ? 200 : 404).type('html').send(renderLandingHTML(template, metadata));
+    domain.assert(product && hasPublishedVariants(product),
+      "Product unavailable", 404, "PRODUCT_UNAVAILABLE");
+    send(res, require("../services/products/metadata")(product, {
+      path: `/products/landing_product/${encodeURIComponent(product.serialNumber)}`,
+    }));
   }),
 );
 router.post(
